@@ -153,6 +153,24 @@ def _cached_audio_prefix_embeds(
     return embeds.masked_scatter(audio_mask.unsqueeze(-1), audio_values.reshape(-1))
 
 
+def _causal_attention_mask(
+    new_steps: int,
+    past_steps: int,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Additive ``[1, 1, new, past + new]`` mask: each new step sees the cached
+    steps and the new steps up to itself."""
+    mask = torch.full(
+        (new_steps, past_steps + new_steps),
+        torch.finfo(dtype).min,
+        device=device,
+        dtype=dtype,
+    )
+    return torch.triu(mask, diagonal=past_steps + 1)[None, None]
+
+
 def _module_device_dtype(module: nn.Module) -> tuple[torch.device, torch.dtype]:
     for param in module.parameters(recurse=True):
         return param.device, param.dtype
@@ -799,6 +817,37 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
         self.vocab_size = int(self.lm_head.weight.shape[0])
 
 
+    def _forward_text_model(
+        self,
+        inputs_embeds: torch.Tensor,
+        *,
+        past_key_values: Any = None,
+        use_cache: bool = True,
+    ):
+        """Decoder forward that always carries its own causal mask.
+
+        Left without a mask, Transformers lets scaled-dot-product attention
+        build the causal mask itself (``is_causal=True``). That kernel returns
+        wrong values for float16 on MPS (macOS 27, torch 2.8 to 2.15), which
+        turns every hypothesis into one repeated token. An explicit mask is the
+        same attention on every device and keeps the decoder independent of
+        that shortcut.
+        """
+        kwargs: dict[str, Any] = {"use_cache": use_cache}
+        if past_key_values is not None:
+            kwargs["past_key_values"] = past_key_values
+        new_steps = int(inputs_embeds.shape[1])
+        if new_steps > 1:
+            get_seq_length = getattr(past_key_values, "get_seq_length", None)
+            past_steps = int(get_seq_length()) if get_seq_length is not None else 0
+            kwargs["attention_mask"] = _causal_attention_mask(
+                new_steps,
+                past_steps,
+                device=inputs_embeds.device,
+                dtype=inputs_embeds.dtype,
+            )
+        return self.text_model(inputs_embeds=inputs_embeds, **kwargs)
+
     def init_cached_audio_decode_state(self) -> CachedAudioDecodeState:
         return CachedAudioDecodeState(
             audio=self.audio_encoder.init_state(),
@@ -953,7 +1002,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
                 max_consecutive_text_tokens=max_consecutive_text_tokens,
             )
 
-        outputs = self.text_model(inputs_embeds=torch.cat(parts, dim=1), use_cache=True)
+        outputs = self._forward_text_model(torch.cat(parts, dim=1))
         past = getattr(outputs, "past_key_values", None)
         if past is None:
             return self._generate_uncached_full_hypothesis(
@@ -1117,9 +1166,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             return _fallback()
         block = torch.cat(parts, dim=1)
 
-        outputs = self.text_model(
-            inputs_embeds=block, past_key_values=cache, use_cache=True
-        )
+        outputs = self._forward_text_model(block, past_key_values=cache)
         past = getattr(outputs, "past_key_values", None)
         if (
             past is None
@@ -1176,8 +1223,8 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             past.crop(prefix_len + accepted)
             generated_ids = generated_ids + [corrected]
             if corrected not in stop_ids and len(generated_ids) < max_new_tokens:
-                step_out = self.text_model(
-                    inputs_embeds=_embed_ids([corrected]),
+                step_out = self._forward_text_model(
+                    _embed_ids([corrected]),
                     past_key_values=past,
                     use_cache=True,
                 )
@@ -1275,8 +1322,8 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             generated_ids.append(int(next_token.tolist()[0]))
             if all_finished or step == max_new_tokens - 1:
                 break
-            outputs = self.text_model(
-                inputs_embeds=self.embed_tokens(next_token[:, None]),
+            outputs = self._forward_text_model(
+                self.embed_tokens(next_token[:, None]),
                 past_key_values=past,
                 use_cache=True,
             )
@@ -1349,8 +1396,8 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             generated = torch.cat([generated, next_token[:, None]], dim=1)
             if all_finished or step == max_new_tokens - 1:
                 break
-            outputs = self.text_model(
-                inputs_embeds=self.embed_tokens(next_token[:, None]),
+            outputs = self._forward_text_model(
+                self.embed_tokens(next_token[:, None]),
                 past_key_values=past,
                 use_cache=True,
             )
@@ -1407,7 +1454,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
                 break
 
             decoder_inputs = torch.cat(parts, dim=1)
-            outputs = self.text_model(inputs_embeds=decoder_inputs, use_cache=False)
+            outputs = self._forward_text_model(decoder_inputs, use_cache=False)
             logits = self.lm_head(outputs.last_hidden_state[:, -1, :])
             next_token, all_finished = session.pick(logits)
             generated = torch.cat([generated, next_token[:, None]], dim=1)
