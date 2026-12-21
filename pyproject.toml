@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qwen3-asr-causal"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone causal streaming runtime for Qwen3-ASR"
 readme = "README.md"
 requires-python = ">=3.11, <3.14"
@@ -25,17 +25,17 @@ dependencies = [
     "numpy",
     "soundfile",
     "torch>=2.0.0",
-    "transformers>=4.57",
+    "transformers>=5.13,<6",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=7.0", "qwen-asr>=0.0.6"]
-streaming = [
-    "qwen-asr>=0.0.6",
-]
+test = ["pytest>=7.0"]
+# Kept so that existing `[streaming]` installs still resolve: the HF backend
+# needs nothing beyond the base dependencies.
+streaming = []
+# vllm.py patches vLLM internals, so the range only covers the minor it runs on.
 vllm = [
-    "qwen-asr>=0.0.6",
-    'vllm[audio]>=0.20.0; sys_platform == "linux"',
+    'vllm[audio]>=0.33,<0.34; sys_platform == "linux"',
     'torchvision; sys_platform == "linux" and platform_machine == "x86_64"',
 ]
 metal = [

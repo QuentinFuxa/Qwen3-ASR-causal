@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 
 from qwen3_asr_causal.model import (  # noqa: E402
     Qwen3ASRRealtimeQwenAudioSurgeryModel,
+    _truncate_cache,
 )
 from qwen3_asr_causal.config import RealtimeAudioConfig  # noqa: E402
 
@@ -141,20 +142,10 @@ def test_cached_path_is_cheaper():
 
 def make_qwen_decoder_model():
     """Wrapper around a small, randomly initialised real Qwen3-ASR decoder."""
-    pytest.importorskip("qwen_asr")
-    from qwen3_asr_causal.model import _register_qwen3_asr_transformers
-
-    _register_qwen3_asr_transformers()
-    from qwen_asr.core.transformers_backend.configuration_qwen3_asr import (
-        Qwen3ASRTextConfig,
-    )
-    from qwen_asr.core.transformers_backend.modeling_qwen3_asr import (
-        Qwen3ASRThinkerTextModel,
-    )
-
+    transformers = pytest.importorskip("transformers")
     torch.manual_seed(0)
-    text_model = Qwen3ASRThinkerTextModel(
-        Qwen3ASRTextConfig(
+    text_model = transformers.Qwen3Model(
+        transformers.Qwen3Config(
             vocab_size=VOCAB,
             hidden_size=D_MODEL,
             intermediate_size=2 * D_MODEL,
@@ -162,7 +153,6 @@ def make_qwen_decoder_model():
             num_attention_heads=4,
             num_key_value_heads=2,
             head_dim=8,
-            rope_scaling={"rope_type": "default", "mrope_section": [2, 1, 1]},
             initializer_range=0.3,
         )
     )
@@ -176,12 +166,15 @@ def test_cached_suffix_forward_matches_one_full_forward():
     torch.manual_seed(3)
     embeds = torch.randn(1, 40, D_MODEL)
     with torch.no_grad():
-        full = model._forward_text_model(embeds, use_cache=False).last_hidden_state
-        prefix = model._forward_text_model(embeds[:, :25])
-        suffix = model._forward_text_model(
-            embeds[:, 25:], past_key_values=prefix.past_key_values
-        )
-    split = torch.cat([prefix.last_hidden_state, suffix.last_hidden_state], dim=1)
+        full, _ = model._forward_text_model(embeds, use_cache=False)
+        prefix, past = model._forward_text_model(embeds[:, :25])
+        suffix, past = model._forward_text_model(embeds[:, 25:], past=past)
+        # The rolling decoder rewinds a real cache between chunks.
+        _truncate_cache(past, 25)
+        replayed, past = model._forward_text_model(embeds[:, 25:], past=past)
+    assert past.get_seq_length() == 40
+    torch.testing.assert_close(replayed, suffix, atol=1e-5, rtol=0)
+    split = torch.cat([prefix, suffix], dim=1)
     torch.testing.assert_close(split, full, atol=1e-5, rtol=0)
 
 
@@ -203,9 +196,7 @@ def test_half_precision_prefix_forward_matches_cpu_float32(device):
     torch.manual_seed(4)
     embeds = torch.randn(1, 48, D_MODEL)
     with torch.no_grad():
-        reference = model._forward_text_model(embeds).last_hidden_state
+        reference, _ = model._forward_text_model(embeds)
         half = model.to(device, torch.float16)
-        hidden = half._forward_text_model(
-            embeds.to(device, torch.float16)
-        ).last_hidden_state
+        hidden, _ = half._forward_text_model(embeds.to(device, torch.float16))
     torch.testing.assert_close(hidden.float().cpu(), reference, atol=0.05, rtol=0)

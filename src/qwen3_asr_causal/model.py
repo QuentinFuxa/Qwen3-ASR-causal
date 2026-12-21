@@ -1,7 +1,7 @@
 """Inference model for the Qwen3 streaming backend.
 
-Wraps the pretrained Qwen3-ASR model (loaded through HF Transformers via the
-``qwen_asr`` registration shim) with a streaming contract:
+Wraps the pretrained Qwen3-ASR model (native in HF Transformers 5, see
+``hf_model.py``) with a streaming contract:
 
 - ``QwenAudioSurgeryEncoder`` re-runs the offline audio tower over a bounded
   local window (left context + right context) and emits only newly finalized
@@ -20,6 +20,7 @@ This file is the promoted inference subset of
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -709,82 +710,25 @@ class QwenAudioSurgeryFrameAdapter(nn.Module):
         return self._project(audio_hidden)
 
 
-def _register_qwen3_asr_transformers() -> None:
-    try:
-        from transformers.utils import generic as transformers_generic
+def _cache_argument(text_model: nn.Module) -> str:
+    """Name of the decoder's KV-cache argument and output field.
 
-        if not hasattr(transformers_generic, "merge_with_config_defaults"):
-            transformers_generic.merge_with_config_defaults = lambda fn: fn
-    except Exception:
-        pass
+    Transformers renamed ``past_key_values`` to ``cache`` during 5.x and drops
+    the old name in 5.40.
+    """
+    parameters = inspect.signature(text_model.forward).parameters
+    return "cache" if "cache" in parameters else "past_key_values"
 
-    from qwen_asr.core.transformers_backend import (
-        Qwen3ASRConfig,
-        Qwen3ASRForConditionalGeneration,
-        Qwen3ASRProcessor,
-    )
-    try:
-        import torch
-        from qwen_asr.core.transformers_backend import modeling_qwen3_asr
 
-        if not hasattr(modeling_qwen3_asr, "_qwen3_asr_default_rope_init"):
+def _truncate_cache(cache: Any, length: int) -> None:
+    """Keep the first ``length`` cached steps.
 
-            def _qwen3_asr_default_rope_init(
-                config,
-                device=None,
-                seq_len=None,
-                layer_type=None,
-            ):
-                standardize = getattr(config, "standardize_rope_params", None)
-                if callable(standardize):
-                    standardize()
-                rope_parameters = getattr(config, "rope_parameters", None) or {}
-                if (
-                    layer_type is not None
-                    and isinstance(rope_parameters, dict)
-                    and layer_type in rope_parameters
-                ):
-                    rope_parameters = rope_parameters[layer_type]
-                base = rope_parameters.get(
-                    "rope_theta",
-                    getattr(config, "rope_theta", 10000.0),
-                )
-                partial_rotary_factor = rope_parameters.get("partial_rotary_factor", 1.0)
-                head_dim = getattr(config, "head_dim", None) or (
-                    config.hidden_size // config.num_attention_heads
-                )
-                dim = int(head_dim * partial_rotary_factor)
-                inv_freq = 1.0 / (
-                    base
-                    ** (
-                        torch.arange(0, dim, 2, dtype=torch.int64).to(
-                            device=device,
-                            dtype=torch.float,
-                        )
-                        / dim
-                    )
-                )
-                return inv_freq, 1.0
-
-            modeling_qwen3_asr._qwen3_asr_default_rope_init = (
-                _qwen3_asr_default_rope_init
-            )
-    except Exception:
-        pass
-    from transformers import AutoConfig, AutoModel, AutoProcessor
-
-    try:
-        AutoConfig.register("qwen3_asr", Qwen3ASRConfig)
-    except ValueError:
-        pass
-    try:
-        AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration)
-    except ValueError:
-        pass
-    try:
-        AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor)
-    except ValueError:
-        pass
+    Transformers 5 only accepts a negative ``crop`` argument, the number of
+    steps to drop from the end.
+    """
+    excess = int(cache.get_seq_length()) - length
+    if excess > 0:
+        cache.crop(-excess)
 
 
 class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
@@ -814,6 +758,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
         self.text_model = text_model
         self.lm_head = lm_head
         self.embed_tokens = self.text_model.embed_tokens
+        self._cache_argument = _cache_argument(text_model)
         self.vocab_size = int(self.lm_head.weight.shape[0])
 
 
@@ -821,10 +766,12 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
         self,
         inputs_embeds: torch.Tensor,
         *,
-        past_key_values: Any = None,
+        past: Any = None,
         use_cache: bool = True,
-    ):
+    ) -> tuple[torch.Tensor, Any]:
         """Decoder forward that always carries its own causal mask.
+
+        Returns the hidden states and the KV cache (None without one).
 
         Left without a mask, Transformers lets scaled-dot-product attention
         build the causal mask itself (``is_causal=True``). That kernel returns
@@ -834,11 +781,11 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
         that shortcut.
         """
         kwargs: dict[str, Any] = {"use_cache": use_cache}
-        if past_key_values is not None:
-            kwargs["past_key_values"] = past_key_values
+        if past is not None:
+            kwargs[self._cache_argument] = past
         new_steps = int(inputs_embeds.shape[1])
         if new_steps > 1:
-            get_seq_length = getattr(past_key_values, "get_seq_length", None)
+            get_seq_length = getattr(past, "get_seq_length", None)
             past_steps = int(get_seq_length()) if get_seq_length is not None else 0
             kwargs["attention_mask"] = _causal_attention_mask(
                 new_steps,
@@ -846,7 +793,8 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
                 device=inputs_embeds.device,
                 dtype=inputs_embeds.dtype,
             )
-        return self.text_model(inputs_embeds=inputs_embeds, **kwargs)
+        outputs = self.text_model(inputs_embeds=inputs_embeds, **kwargs)
+        return outputs.last_hidden_state, getattr(outputs, self._cache_argument, None)
 
     def init_cached_audio_decode_state(self) -> CachedAudioDecodeState:
         return CachedAudioDecodeState(
@@ -1002,8 +950,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
                 max_consecutive_text_tokens=max_consecutive_text_tokens,
             )
 
-        outputs = self._forward_text_model(torch.cat(parts, dim=1))
-        past = getattr(outputs, "past_key_values", None)
+        hidden, past = self._forward_text_model(torch.cat(parts, dim=1))
         if past is None:
             return self._generate_uncached_full_hypothesis(
                 fixed_prefix=fixed_prefix,
@@ -1020,7 +967,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
                 no_repeat_ngram_size=no_repeat_ngram_size,
                 max_consecutive_text_tokens=max_consecutive_text_tokens,
             )
-        logits = self.lm_head(outputs.last_hidden_state[:, -1, :])
+        logits = self.lm_head(hidden[:, -1, :])
         return self._greedy_decode_with_cache(
             past=past,
             logits=logits,
@@ -1166,8 +1113,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             return _fallback()
         block = torch.cat(parts, dim=1)
 
-        outputs = self._forward_text_model(block, past_key_values=cache)
-        past = getattr(outputs, "past_key_values", None)
+        hidden, past = self._forward_text_model(block, past=cache)
         if (
             past is None
             or not hasattr(past, "crop")
@@ -1177,9 +1123,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             return _fallback()
 
         prefix_len = len(head_ids) + audio_steps + len(tail_ids)
-        verify_logits = self.lm_head(
-            outputs.last_hidden_state[:, -(draft_len + 1) :, :]
-        )
+        verify_logits = self.lm_head(hidden[:, -(draft_len + 1) :, :])
 
         session = _GreedyControlSession(
             batch_size=1,
@@ -1220,16 +1164,13 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
         if corrected is not None:
             # Divergence: drop the rejected draft KV, take the corrected pick
             # (already computed), and resume sequentially if budget remains.
-            past.crop(prefix_len + accepted)
+            _truncate_cache(past, prefix_len + accepted)
             generated_ids = generated_ids + [corrected]
             if corrected not in stop_ids and len(generated_ids) < max_new_tokens:
-                step_out = self._forward_text_model(
-                    _embed_ids([corrected]),
-                    past_key_values=past,
-                    use_cache=True,
+                hidden, past = self._forward_text_model(
+                    _embed_ids([corrected]), past=past
                 )
-                past = getattr(step_out, "past_key_values", past)
-                logits = self.lm_head(step_out.last_hidden_state[:, -1, :])
+                logits = self.lm_head(hidden[:, -1, :])
                 before = len(generated_ids)
                 generated_ids = self._rolling_sequential_tail(
                     past=past,
@@ -1272,7 +1213,7 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             sequential_steps = len(generated_ids) - before
 
         # Restore the audio-prefix-only cache for the next chunk.
-        past.crop(len(head_ids) + audio_steps)
+        _truncate_cache(past, len(head_ids) + audio_steps)
         state.decoder = DecoderRollingState(
             cache=past,
             head_token_ids=tuple(head_ids),
@@ -1322,13 +1263,10 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             generated_ids.append(int(next_token.tolist()[0]))
             if all_finished or step == max_new_tokens - 1:
                 break
-            outputs = self._forward_text_model(
-                self.embed_tokens(next_token[:, None]),
-                past_key_values=past,
-                use_cache=True,
+            hidden, past = self._forward_text_model(
+                self.embed_tokens(next_token[:, None]), past=past
             )
-            past = getattr(outputs, "past_key_values", past)
-            logits = self.lm_head(outputs.last_hidden_state[:, -1, :])
+            logits = self.lm_head(hidden[:, -1, :])
         return generated_ids
 
     def _make_control_session(
@@ -1396,13 +1334,10 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
             generated = torch.cat([generated, next_token[:, None]], dim=1)
             if all_finished or step == max_new_tokens - 1:
                 break
-            outputs = self._forward_text_model(
-                self.embed_tokens(next_token[:, None]),
-                past_key_values=past,
-                use_cache=True,
+            hidden, past = self._forward_text_model(
+                self.embed_tokens(next_token[:, None]), past=past
             )
-            past = getattr(outputs, "past_key_values", past)
-            logits = self.lm_head(outputs.last_hidden_state[:, -1, :])
+            logits = self.lm_head(hidden[:, -1, :])
         return generated[:, prompt_steps:]
 
     def _generate_uncached_full_hypothesis(
@@ -1454,8 +1389,8 @@ class Qwen3ASRRealtimeQwenDecoderModel(nn.Module):
                 break
 
             decoder_inputs = torch.cat(parts, dim=1)
-            outputs = self._forward_text_model(decoder_inputs, use_cache=False)
-            logits = self.lm_head(outputs.last_hidden_state[:, -1, :])
+            hidden, _ = self._forward_text_model(decoder_inputs, use_cache=False)
+            logits = self.lm_head(hidden[:, -1, :])
             next_token, all_finished = session.pick(logits)
             generated = torch.cat([generated, next_token[:, None]], dim=1)
             if all_finished:
@@ -1510,15 +1445,17 @@ class Qwen3ASRRealtimeQwenAudioSurgeryModel(Qwen3ASRRealtimeQwenDecoderModel):
         bos_token_id: int,
         wait_token_id: int | None = None,
         dtype: torch.dtype = torch.bfloat16,
-        device_map: str | dict[str, Any] | None = "cpu",
         attn_implementation: str | None = None,
     ) -> "Qwen3ASRRealtimeQwenAudioSurgeryModel":
-        _register_qwen3_asr_transformers()
-        from transformers import AutoConfig, AutoModel
+        from .hf_model import (
+            QwenAudioTower,
+            load_qwen3_asr_config,
+            load_qwen3_asr_model,
+        )
 
-        qwen_config = AutoConfig.from_pretrained(qwen_model_id)
-        text_config = qwen_config.thinker_config.text_config
-        audio_config = qwen_config.thinker_config.audio_config
+        qwen_config = load_qwen3_asr_config(qwen_model_id)
+        text_config = qwen_config.text_config
+        audio_config = qwen_config.audio_config
         if config is None:
             config = RealtimeAudioConfig(
                 d_model=int(text_config.hidden_size),
@@ -1535,21 +1472,16 @@ class Qwen3ASRRealtimeQwenAudioSurgeryModel(Qwen3ASRRealtimeQwenDecoderModel):
                 f"{int(audio_config.num_mel_bins)}"
             )
 
-        load_kwargs: dict[str, Any] = {
-            "dtype": dtype,
-            "device_map": device_map,
-            "low_cpu_mem_usage": True,
-        }
+        load_kwargs: dict[str, Any] = {"dtype": dtype}
         if attn_implementation:
             load_kwargs["attn_implementation"] = attn_implementation
-        qwen_model = AutoModel.from_pretrained(qwen_model_id, **load_kwargs)
-        thinker = qwen_model.thinker
+        qwen_model = load_qwen3_asr_model(qwen_model_id, **load_kwargs)
         return cls(
             config,
             qwen_model_id=qwen_model_id,
-            audio_tower=thinker.audio_tower,
-            text_model=thinker.model,
-            lm_head=thinker.lm_head,
+            audio_tower=QwenAudioTower(qwen_model),
+            text_model=qwen_model.model.language_model,
+            lm_head=qwen_model.lm_head,
             bos_token_id=bos_token_id,
             wait_token_id=wait_token_id,
             audio_output_dim=int(getattr(audio_config, "output_dim", config.d_model)),

@@ -28,7 +28,7 @@ from qwen3_asr_causal.causal import (
 )
 from qwen3_asr_causal.model import (
     QwenAudioSurgeryEncoder,
-    _register_qwen3_asr_transformers,
+    _cache_argument,
 )
 from qwen3_asr_causal.config import RealtimeAudioConfig
 
@@ -51,13 +51,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    _register_qwen3_asr_transformers()
-    from transformers import AutoConfig, AutoModel
+    from transformers import Qwen3ASRForConditionalGeneration
 
-    hf_config = AutoConfig.from_pretrained("Qwen/Qwen3-ASR-0.6B")
-    model = AutoModel.from_config(hf_config)  # random init, no weight download
-    thinker = getattr(model, "thinker", model)
-    tower = thinker.audio_tower
+    from qwen3_asr_causal.hf_model import QwenAudioTower, load_qwen3_asr_config
+
+    hf_config = load_qwen3_asr_config("Qwen/Qwen3-ASR-0.6B")
+    model = Qwen3ASRForConditionalGeneration(hf_config)  # random init, no weight download
+    tower = QwenAudioTower(model)
 
     class _Holder:
         class audio_encoder:
@@ -65,9 +65,10 @@ def main() -> None:
 
     load_tower_checkpoint(_Holder, args.tower_state_dict)
     tower.eval()
-    text_model = thinker.model.eval()
+    text_model = model.model.language_model.eval()
+    cache_argument = _cache_argument(text_model)
     text_dtype = next(text_model.parameters()).dtype
-    d_text = int(hf_config.thinker_config.text_config.hidden_size)
+    d_text = int(hf_config.text_config.hidden_size)
 
     # ---- encoder, causal steady state (15 s KV window filled) ----
     enc_c = QwenAudioCausalKVEncoder(
@@ -104,12 +105,12 @@ def main() -> None:
                     inputs_embeds=torch.randn(1, n_past, d_text, dtype=text_dtype),
                     use_cache=True,
                 )
-            past = out.past_key_values
+            past = getattr(out, cache_argument)
         return gflops(
             lambda: text_model(
                 inputs_embeds=torch.randn(1, n_new, d_text, dtype=text_dtype),
-                past_key_values=past,
                 use_cache=True,
+                **{cache_argument: past},
             )
         )
 
