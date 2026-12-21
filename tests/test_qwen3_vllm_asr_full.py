@@ -2079,8 +2079,8 @@ def test_vllm_live_scheduler_patch_replaces_prompt_and_keeps_kv_prefix():
         _all_token_ids=list(range(7)) + [201, 202],
         _output_token_ids=[201, 202],
         spec_token_ids=[301],
-        num_output_placeholders=3,
-        discard_latest_async_tokens=True,
+        num_output_placeholders=0,
+        num_in_flight_tokens=0,
         num_computed_tokens=7,
         num_prompt_tokens=7,
         block_hashes=["old-block-0", "old-block-1", "old-block-2"],
@@ -2092,7 +2092,7 @@ def test_vllm_live_scheduler_patch_replaces_prompt_and_keeps_kv_prefix():
         recorded_events=[],
     )
     scheduler = SimpleNamespace(
-        block_size=4,
+        hash_block_size=4,
         log_stats=False,
         num_waiting_for_streaming_input=1,
     )
@@ -2105,8 +2105,7 @@ def test_vllm_live_scheduler_patch_replaces_prompt_and_keeps_kv_prefix():
     assert session._all_token_ids == list(range(100, 108))
     assert session._output_token_ids == []
     assert session.spec_token_ids == []
-    assert session.num_output_placeholders == 0
-    assert session.discard_latest_async_tokens is True
+    assert session.max_tokens == 16
     assert session.num_computed_tokens == 5
     assert session.num_prompt_tokens == 8
     assert session.cache_salt == "stable-salt"
@@ -2120,69 +2119,57 @@ def test_vllm_live_scheduler_patch_replaces_prompt_and_keeps_kv_prefix():
     assert scheduler.num_waiting_for_streaming_input == 0
 
 
-def test_vllm_live_scheduler_patch_discards_stale_async_output():
-    vllm = pytest.importorskip("vllm")
-    assert vllm is not None
+def test_vllm_live_update_after_stop_drops_the_in_flight_step():
+    """Async scheduling runs one step ahead: a turn that stops still has a token
+    in flight, which must not leak into the next prompt."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("vllm")
     if not _patch_vllm_live_prompt_embeds_streaming():
         pytest.skip("installed vLLM does not expose compatible V1 streaming hooks")
 
-    from vllm.v1.core.sched import async_scheduler as async_sched_module
-
-    request = SimpleNamespace(
-        discard_latest_async_tokens=True,
-        num_output_placeholders=0,
-    )
-
-    new_token_ids, stopped = async_sched_module.AsyncScheduler._update_request_with_output(
-        SimpleNamespace(),
-        request,
-        [123],
-    )
-
-    assert new_token_ids == []
-    assert stopped is False
-    assert request.discard_latest_async_tokens is False
-    assert request.num_output_placeholders == 0
-
-
-def test_vllm_live_async_scheduler_patch_tolerates_excess_tokens():
-    vllm = pytest.importorskip("vllm")
-    assert vllm is not None
-    if not _patch_vllm_live_prompt_embeds_streaming():
-        pytest.skip("installed vLLM does not expose compatible V1 streaming hooks")
+    from collections import deque
 
     from vllm.sampling_params import SamplingParams
-    from vllm.v1.core.sched import async_scheduler as async_sched_module
-    from vllm.v1.request import Request, RequestStatus
-
-    class FakeKVCacheManager:
-        def __init__(self):
-            self.cached = []
-
-        def cache_blocks(self, request, num_computed_tokens):
-            self.cached.append((request.request_id, num_computed_tokens))
+    from vllm.v1.core.sched import scheduler as sched_module
+    from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 
     request = Request(
         request_id="wlk-live",
         prompt_token_ids=[1, 2, 3],
         sampling_params=SamplingParams(max_tokens=8),
         pooling_params=None,
-        cache_salt=_encode_vllm_live_cache_salt("stable-salt", prefix_keep_len=0),
+        resumable=True,
     )
-    request._wlk_live_prompt_embeds_streaming = True
-    request.status = RequestStatus.RUNNING
+    request.append_output_token_ids(123)
+    request.status = RequestStatus.FINISHED_STOPPED
+    request.num_computed_tokens = 5
+    request.num_in_flight_tokens = 1
     request.num_output_placeholders = 1
-    request.num_computed_tokens = 4
-    scheduler = SimpleNamespace(max_model_len=128, kv_cache_manager=FakeKVCacheManager())
 
-    new_token_ids, stopped = async_sched_module.AsyncScheduler._update_request_with_output(
-        scheduler,
-        request,
-        [123, 124],
+    update = StreamingUpdate(
+        mm_features=None,
+        prompt_token_ids=[4, 5, 6, 7],
+        max_tokens=16,
+        arrival_time=1.0,
+        sampling_params=SamplingParams(max_tokens=16),
+    )
+    update.prompt_embeds = torch.zeros((4, 2))
+    update.cache_salt = _encode_vllm_live_cache_salt(None, prefix_keep_len=2)
+    request.streaming_queue = deque([update])
+    scheduler = SimpleNamespace(hash_block_size=4, log_stats=False)
+    scheduler._update_request_as_session = (
+        lambda session, item: sched_module.Scheduler._update_request_as_session(
+            scheduler, session, item
+        )
     )
 
-    assert new_token_ids == [123, 124]
-    assert stopped is False
+    finished = sched_module.Scheduler._handle_stopped_request(scheduler, request)
+
+    assert finished is False
+    assert list(request.prompt_token_ids) == [4, 5, 6, 7]
+    assert list(request.all_token_ids) == [4, 5, 6, 7]
+    assert request.num_computed_tokens == 2
     assert request.num_output_placeholders == 0
-    assert request.output_token_ids[-2:] == [123, 124]
-    assert scheduler.kv_cache_manager.cached == [("wlk-live", 4)]
+    assert request.num_stale_output_tokens == 1
+    assert request.drop_stale_output is True
+    assert request.max_tokens == 16

@@ -77,6 +77,7 @@ def test_prod_causal_matches_experiments_harness():
 
     from qwen3_asr_causal.asr import Qwen3StreamingASR
     from qwen3_asr_causal.causal import load_tower_checkpoint
+    from qwen3_asr_causal.hf_model import QwenAudioTower, load_qwen3_asr_model
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = "bfloat16" if device == "cuda" else "float32"
@@ -98,14 +99,18 @@ def test_prod_causal_matches_experiments_harness():
         qwen_audio_left_context_sec=15.0,
         qwen_audio_block_bidirectional=True,
     )
+    # The experiments' own loader needs qwen-asr, which pins Transformers 4.
+    native = load_qwen3_asr_model("Qwen/Qwen3-ASR-0.6B", dtype=getattr(torch, dtype))
     exp_model = (
-        ExpModel.from_qwen_pretrained(
-            "Qwen/Qwen3-ASR-0.6B",
-            config=exp_config,
+        ExpModel(
+            exp_config,
+            qwen_model_id="Qwen/Qwen3-ASR-0.6B",
+            audio_tower=QwenAudioTower(native),
+            text_model=native.model.language_model,
+            lm_head=native.lm_head,
             bos_token_id=asr.model.bos_token_id,
             wait_token_id=None,
-            dtype=getattr(torch, dtype),
-            device_map="cpu",
+            audio_output_dim=exp_config.d_model,
         )
         .to(device)
         .eval()

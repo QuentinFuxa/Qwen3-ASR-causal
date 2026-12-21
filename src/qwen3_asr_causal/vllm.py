@@ -199,7 +199,7 @@ def _load_vllm_runtime():
 def _patch_vllm_mrope_prompt_embeds() -> None:
     """Allow Qwen3-ASR causal prompt embeds through vLLM V1.
 
-    vLLM 0.23 accepts prompt_embeds, but its V1 Qwen3-ASR runner asserts that
+    vLLM accepts prompt_embeds, but its V1 Qwen3-ASR runner may assert that
     prompt_token_ids are present before initializing M-RoPE positions. Our
     causal path bypasses vLLM's audio placeholder and supplies the exact
     expanded embeddings; with no multimodal features, Qwen3-ASR's own M-RoPE
@@ -332,21 +332,17 @@ def _patch_vllm_qwen3_asr_audio_embeds() -> bool:
             continue
 
         parser_cls = getattr(module, "Qwen3ASRMultiModalDataParser", None)
-        processor_cls = getattr(module, "Qwen3ASRMultiModalProcessor", None)
         model_cls = getattr(module, "Qwen3ASRForConditionalGeneration", None)
         field_config_fn = getattr(module, "_qwen3asr_field_config", None)
         dict_embedding_items = getattr(module, "DictEmbeddingItems", None)
         field_config_cls = getattr(module, "MultiModalFieldConfig", None)
-        batch_feature_cls = getattr(module, "BatchFeature", None)
         if not all(
             (
                 parser_cls,
-                processor_cls,
                 model_cls,
                 field_config_fn,
                 dict_embedding_items,
                 field_config_cls,
-                batch_feature_cls,
             )
         ):
             continue
@@ -392,29 +388,6 @@ def _patch_vllm_qwen3_asr_audio_embeds() -> bool:
             return _orig(self, data)
 
         parser_cls._parse_audio_data = patched_parse_audio_data
-
-        original_call_hf_processor = processor_cls._call_hf_processor
-
-        def patched_call_hf_processor(
-            self,
-            prompt,
-            mm_data,
-            mm_kwargs,
-            tok_kwargs,
-            _orig=original_call_hf_processor,
-            _batch_feature=batch_feature_cls,
-        ):
-            # Qwen3-ASR's HF processor expands audio tokens only when raw audio
-            # is present. For precomputed embeddings, tokenize the prompt text
-            # directly and let vLLM apply prompt replacements from passthrough
-            # audio_embed/audio_length tensors, matching Qwen2-audio behavior.
-            if not mm_data.get("audio") and not mm_data.get("audios"):
-                prompt_ids = self.info.get_tokenizer().encode(prompt)
-                prompt_ids = self._apply_hf_processor_tokens_only(prompt_ids)
-                return _batch_feature(dict(input_ids=[prompt_ids]), tensor_type="pt")
-            return _orig(self, prompt, mm_data, mm_kwargs, tok_kwargs)
-
-        processor_cls._call_hf_processor = patched_call_hf_processor
 
         original_parse_audio_input = model_cls._parse_and_validate_audio_input
 
@@ -784,7 +757,6 @@ def _patch_vllm_live_prompt_embeds_streaming() -> bool:
         import textwrap
 
         from vllm.v1.core.sched import output as sched_output_module
-        from vllm.v1.core.sched import async_scheduler as async_sched_module
         from vllm.v1.core.sched import scheduler as sched_module
         from vllm.v1.engine import async_llm as async_llm_module
         from vllm.v1.engine import input_processor as input_processor_module
@@ -952,14 +924,10 @@ def _patch_vllm_live_prompt_embeds_streaming() -> bool:
         def patched_new_request_data_from_request(
             cls,
             request,
-            block_ids,
-            prefill_token_ids=None,
+            *args,
+            **kwargs,
         ):
-            data = original_new_request_data_from_request(
-                request,
-                block_ids,
-                prefill_token_ids,
-            )
+            data = original_new_request_data_from_request(request, *args, **kwargs)
             prompt_embeds = getattr(data, "prompt_embeds", None)
             if prompt_embeds is not None:
                 restored_mask = _vllm_live_full_prompt_is_token_ids(
@@ -1109,10 +1077,6 @@ def _patch_vllm_live_prompt_embeds_streaming() -> bool:
             if prefix_keep_len is None or prompt_embeds is None:
                 return original_update_session(self, session, update)
 
-            pending_output_placeholders = max(
-                0,
-                int(getattr(session, "num_output_placeholders", 0) or 0),
-            )
             prompt_len = int(prompt_embeds.shape[-2])
             prefix_keep_len = min(
                 int(prefix_keep_len),
@@ -1127,7 +1091,6 @@ def _patch_vllm_live_prompt_embeds_streaming() -> bool:
                 )
 
             session.prompt_embeds = prompt_embeds
-            session._wlk_live_prompt_embeds_streaming = True
             session.prompt_token_ids = prompt_token_ids
             if hasattr(session, "prompt_is_token_ids"):
                 session.prompt_is_token_ids = _vllm_live_full_prompt_is_token_ids(
@@ -1142,20 +1105,18 @@ def _patch_vllm_live_prompt_embeds_streaming() -> bool:
             session._all_token_ids[:] = prompt_token_ids
             session._output_token_ids.clear()
             session.spec_token_ids.clear()
-            if hasattr(session, "num_output_placeholders"):
-                session.num_output_placeholders = 0
-            if hasattr(session, "discard_latest_async_tokens"):
-                session.discard_latest_async_tokens = pending_output_placeholders > 0
+            # The scheduler already dropped the previous turn's in-flight output
+            # and its placeholders when that turn stopped.
             session.num_computed_tokens = prefix_keep_len
             session.num_prompt_tokens = prompt_len
 
-            block_size = max(1, int(getattr(self, "block_size", 1) or 1))
-            del session.block_hashes[prefix_keep_len // block_size :]
+            del session.block_hashes[prefix_keep_len // self.hash_block_size :]
             if hasattr(session, "_prompt_embeds_per_block_hashes"):
                 session._prompt_embeds_per_block_hashes.clear()
             session.update_block_hashes()
             session.arrival_time = update.arrival_time
             session.sampling_params = update.sampling_params
+            session.max_tokens = update.max_tokens
             if session.status == sched_module.RequestStatus.WAITING_FOR_STREAMING_REQ:
                 self.num_waiting_for_streaming_input -= 1
             session.status = sched_module.RequestStatus.WAITING
@@ -1165,72 +1126,6 @@ def _patch_vllm_live_prompt_embeds_streaming() -> bool:
 
         scheduler_cls._update_request_as_session = patched_update_request_as_session
         scheduler_cls._wlk_live_prompt_embeds_patch = True
-
-    async_scheduler_cls = getattr(async_sched_module, "AsyncScheduler", None)
-    if async_scheduler_cls is not None and not async_scheduler_cls.__dict__.get(
-        "_wlk_live_async_prompt_embeds_patch",
-        False,
-    ):
-        original_async_update_request_with_output = (
-            async_scheduler_cls._update_request_with_output
-        )
-
-        def patched_async_update_request_with_output(
-            self,
-            request,
-            new_token_ids,
-        ):
-            if not getattr(request, "_wlk_live_prompt_embeds_streaming", False):
-                return original_async_update_request_with_output(
-                    self,
-                    request,
-                    new_token_ids,
-                )
-
-            if getattr(request, "discard_latest_async_tokens", False):
-                request.discard_latest_async_tokens = False
-                if hasattr(request, "num_output_placeholders"):
-                    request.num_output_placeholders = max(
-                        0,
-                        int(getattr(request, "num_output_placeholders", 0) or 0)
-                        - len(new_token_ids or []),
-                    )
-                return [], False
-
-            status_before_update = getattr(request, "status", None)
-            new_token_ids, stopped = sched_module.Scheduler._update_request_with_output(
-                self,
-                request,
-                new_token_ids,
-            )
-
-            placeholders = max(
-                0,
-                int(getattr(request, "num_output_placeholders", 0) or 0),
-            )
-            if len(new_token_ids) >= placeholders:
-                request.num_output_placeholders = 0
-            else:
-                request.num_output_placeholders = placeholders - len(new_token_ids)
-
-            if (
-                status_before_update == sched_module.RequestStatus.RUNNING
-                and hasattr(self, "kv_cache_manager")
-            ):
-                self.kv_cache_manager.cache_blocks(
-                    request,
-                    max(
-                        0,
-                        int(getattr(request, "num_computed_tokens", 0) or 0)
-                        - int(getattr(request, "num_output_placeholders", 0) or 0),
-                    ),
-                )
-            return new_token_ids, stopped
-
-        async_scheduler_cls._update_request_with_output = (
-            patched_async_update_request_with_output
-        )
-        async_scheduler_cls._wlk_live_async_prompt_embeds_patch = True
 
     async_llm_cls = getattr(async_llm_module, "AsyncLLM", None)
     if async_llm_cls is not None and not getattr(
@@ -1248,7 +1143,7 @@ def _patch_vllm_live_prompt_embeds_streaming() -> bool:
         else:
             rejection = re.compile(
                 r"(?P<indent> +)if req\.prompt_embeds is not None:\n"
-                r"(?P=indent)    raise ValueError\(\n"
+                r"(?P=indent)    raise \w+\(\n"
                 r"(?P=indent)        \"prompt_embeds not supported for streaming inputs\"\n"
                 r"(?P=indent)    \)\n"
             )
@@ -1703,7 +1598,7 @@ def _ensure_qwen3_asr_text_decoder_model(
 
     vLLM's Qwen3-ASR runner is multimodal and currently forces the slow
     prompt-embeds path for causal audio embeddings. The text decoder itself is
-    just Qwen3, so this helper materializes ``thinker.model`` + ``lm_head`` as
+    just Qwen3, so this helper materializes the language model + ``lm_head`` as
     a local text-only model that vLLM can run with its normal CUDA graph path.
     """
     if output_dir:
@@ -1724,37 +1619,16 @@ def _ensure_qwen3_asr_text_decoder_model(
     import json
 
     import torch
-    from transformers import AutoConfig, AutoModel, AutoTokenizer
-    from transformers import Qwen3Config, Qwen3ForCausalLM
-    from .model import _register_qwen3_asr_transformers
+    from transformers import AutoTokenizer, Qwen3ForCausalLM
+
+    from .hf_model import load_qwen3_asr_model
 
     logger.info("[qwen3-vllm] exporting Qwen3-ASR text decoder from '%s' ...", model_id)
-    _register_qwen3_asr_transformers()
-    hf_config = AutoConfig.from_pretrained(model_id)
-    text_config = hf_config.thinker_config.text_config
-    cfg_dict = text_config.to_dict()
-    for key in ("architectures", "auto_map", "model_type", "rope_scaling"):
-        cfg_dict.pop(key, None)
-    qwen3_config = Qwen3Config(**cfg_dict)
-    text_lm = Qwen3ForCausalLM(qwen3_config)
-
-    qwen_model = AutoModel.from_pretrained(
-        model_id,
-        dtype=torch.bfloat16,
-        device_map="cpu",
-        low_cpu_mem_usage=True,
-    )
-    thinker = qwen_model.thinker
-    state = {f"model.{key}": value for key, value in thinker.model.state_dict().items()}
-    state.update(
-        {f"lm_head.{key}": value for key, value in thinker.lm_head.state_dict().items()}
-    )
-    missing, unexpected = text_lm.load_state_dict(state, strict=False)
-    if missing or unexpected:
-        raise RuntimeError(
-            "could not export Qwen3-ASR text decoder cleanly: "
-            f"missing={missing[:8]!r} unexpected={unexpected[:8]!r}"
-        )
+    qwen_model = load_qwen3_asr_model(model_id, dtype=torch.bfloat16)
+    with torch.device("meta"):
+        text_lm = Qwen3ForCausalLM(qwen_model.config.text_config)
+    text_lm.model = qwen_model.model.language_model
+    text_lm.lm_head = qwen_model.lm_head
 
     out.mkdir(parents=True, exist_ok=True)
     text_lm.save_pretrained(out, safe_serialization=True)
@@ -2697,7 +2571,7 @@ class _Qwen3VLLMCausalSession:
             prompt_head_len=len(self.prompt_head_ids),
             audio_steps=audio_steps,
         )
-        # vLLM 0.23 accepts already-processed decoder inputs via type="embeds".
+        # vLLM accepts already-processed decoder inputs via type="embeds".
         # This keeps the full per-position text/audio mask intact instead of
         # letting the chat preprocessor rebuild a compact text-only mask.
         tagged["type"] = "embeds"

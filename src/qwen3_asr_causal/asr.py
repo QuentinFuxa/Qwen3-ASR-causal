@@ -20,10 +20,7 @@ from .languages import (
 )
 
 from .features import StreamingMelExtractor
-from .model import (
-    Qwen3ASRRealtimeQwenAudioSurgeryModel,
-    _register_qwen3_asr_transformers,
-)
+from .model import Qwen3ASRRealtimeQwenAudioSurgeryModel
 from .config import RealtimeAudioConfig
 from .model_paths import (
     DEFAULT_CAUSAL_TOWER_CHECKPOINT,
@@ -56,7 +53,7 @@ QWEN3_STREAMING_MODEL_MAPPING = {
 
 def _missing_dependency_error(reason: str) -> ImportError:
     return ImportError(
-        "qwen3-streaming requires torch, transformers and the qwen-asr package. "
+        "qwen3-streaming requires torch and transformers 5.13 or later. "
         "Install with: pip install 'qwen3-asr-causal[streaming]'. "
         f"Details: {reason}"
     )
@@ -83,7 +80,9 @@ class Qwen3StreamingASR:
     def __init__(self, logfile=sys.stderr, **kwargs):
         try:
             import torch
-            from transformers import AutoProcessor, AutoTokenizer
+            from transformers import AutoTokenizer
+
+            from .hf_model import load_mel_feature_extractor, load_qwen3_asr_config
         except ImportError as exc:
             raise _missing_dependency_error(str(exc)) from exc
 
@@ -235,13 +234,9 @@ class Qwen3StreamingASR:
             self.device,
             self.dtype,
         )
-        _register_qwen3_asr_transformers()
-        from transformers import AutoConfig
-
         self.qwen_tokenizer = AutoTokenizer.from_pretrained(model_id)
-        self.feature_extractor = AutoProcessor.from_pretrained(model_id).feature_extractor
-        hf_config = AutoConfig.from_pretrained(model_id)
-        text_config = hf_config.thinker_config.text_config
+        self.feature_extractor = load_mel_feature_extractor(model_id)
+        text_config = load_qwen3_asr_config(model_id).text_config
 
         causal = self.audio_backend == "causal"
         self.audio_config = RealtimeAudioConfig(
@@ -268,7 +263,6 @@ class Qwen3StreamingASR:
                 ),
                 wait_token_id=None,
                 dtype=self.dtype,
-                device_map="cpu",
                 attn_implementation=self.attn_implementation,
             )
             .to(self.device)

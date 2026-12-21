@@ -21,6 +21,12 @@ For CUDA/vLLM serving, including the causal audio tower path:
 pip install -e ".[vllm]"
 ```
 
+The runtime uses the Qwen3-ASR implementation built into Transformers (5.13 or
+later) and reads both the original `Qwen/Qwen3-ASR-*` checkpoints and the
+converted `*-hf` ones. The `qwen-asr` package is not needed. The vLLM backend
+patches vLLM internals, so it accepts one vLLM minor version at a time
+(currently 0.33).
+
 For Apple Silicon vLLM Metal serving, install vLLM with the official
 vllm-metal instructions first, then install the Metal extra:
 
@@ -136,7 +142,7 @@ Key numbers:
 - Apple M5 vLLM Metal: normal 0.262 RTF, causal 0.156 RTF.
 - Apple M-series HF/MPS fp16: causal 0.116 RTF over the full 21-talk set,
   and quality parity with the CUDA bf16 runs.
-- A100 vLLM CUDA: normal 0.146 RTF, causal `vllm-live` 0.099 RTF.
+- A100 vLLM CUDA (earlier vLLM version, not repeated on 0.33): normal 0.146 RTF, causal `vllm-live` 0.099 RTF.
 - The A100 `vllm-text` fallback measured 0.113 RTF on the same 22 s smoke.
 - CPU fp32 (Apple M-series cores): causal 0.82 RTF on a 277 s talk,
   real-time capable, single session.
